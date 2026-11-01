@@ -6,6 +6,7 @@
 //   IPS patch format (community); UPS & BPS formats by Near (byuu)
 //   libretro-thumbnails — box artwork; libretro-database — cheat data
 //   RomHack Plaza & the ROM-hacking community — hack listings/files
+//   RomHacking.net & its contributors — fan translation / hack listings
 //   GitHub patch authors (infinest and others) — MD+/MSU-1 patch
 //     repos and their release files, hunted since v1.03
 //   MiNERVA Archive (the community Myrient rescue) — mirror of
@@ -6647,6 +6648,295 @@ fn search_plaza_query(q: &str) -> Vec<HackEntry> {
     out
 }
 
+
+// ---------------- RomHacking.net hunt (James, Nov 1 2026) ----------
+//
+// The canonical fan-translation / hack archive, added as
+// a hunt source in the generic "🔍 Hacks & patches"
+// window next to RomHack Plaza (the MSU hunt does not use
+// it — that window is title-filtered to MSU-1 / MD+
+// packs). No official API exists; search_plaza's shape is
+// mirrored against what the site itself does. Its
+// listing pages ship an empty results table that the
+// site's own javascript fills with an AJAX call
+// (X-App-Ajax: true) carrying the filter form's fields,
+// including a hidden per-session token from the listing
+// page itself. So the flow is: GET the section page
+// (token + session cookie), then GET the same URL with
+// the form fields + the AJAX header; the answer is JSON
+// whose "html" field holds server-rendered result rows.
+// The parsers below are pure and pinned by --selftest
+// against rows captured from the real site (fixtures:
+// ~/workspace/emu-front-rust/romhacking/fixtures-src/).
+//
+// HONEST STATE, measured live Nov 1 2026 from James's
+// laptop AND from Maya's VM: the whole romhacking.net
+// zone answers non-browser clients with a Cloudflare
+// Managed Challenge ("Just a moment…", HTTP 403) — home
+// page, listings, robots.txt, every path. No bypass is
+// attempted, ever. When the challenge is what comes
+// back, the search returns nothing and raises RHDN_GATED
+// so the window can say plainly that the site is
+// bot-checked right now instead of claiming no hacks
+// exist. If the gate ever lifts, the same code starts
+// returning entries with no changes.
+//
+// Downloads: an entry page carries exactly one download
+// link, /download/<section>/<id>/, and that endpoint is
+// itself a human-verification page (it prints a password
+// a person types back). The shared chain's page scan
+// finds no direct file link there, so RHDN entries take
+// the browser fallback — James downloads in his browser
+// (passing the check as the human he is) and
+// watch_downloads_for_patch picks the file up, exactly
+// like Plaza's page-only entries. Entries stay listed
+// either way (James's standing show-them rule).
+
+/// True when the body is Cloudflare's challenge page
+/// rather than site content. Pure — pinned by --selftest
+/// against the real challenge page served Nov 1 2026.
+fn rhdn_is_challenge(body: &str) -> bool {
+    body.contains("challenge-platform")
+        || body.contains("__cf_chl")
+        || body.contains("cf-challenge")
+        || (body.contains("Just a moment")
+            && body.to_lowercase().contains("cloudflare"))
+}
+
+/// The hidden form token a RHDN listing page carries
+/// (name="token" … value="…"). The site's own javascript
+/// submits it with the search; the AJAX call mirrors
+/// that. Pure — pinned by --selftest against the real
+/// tag captured Oct 2026.
+fn parse_rhdn_token(html: &str) -> Option<String> {
+    let pos = html.find("name=\"token\"")?;
+    let rest = &html[pos..];
+    let vpos = rest.find("value=\"")? + 7;
+    let end = rest[vpos..].find('"')? + vpos;
+    let tok = &rest[vpos..end];
+    if tok.is_empty() {
+        None
+    } else {
+        Some(tok.to_string())
+    }
+}
+
+/// Parse RHDN result rows — the server-rendered table
+/// rows (also what the AJAX "html" field carries): each
+/// result is an anchor to /translations/<id>/ or
+/// /hacks/<id>/ whose text is the entry title. Labelled
+/// " · RomHacking.net" (the Minerva pattern) so the
+/// window shows where a hit came from. Pure — pinned by
+/// --selftest against real captured rows.
+fn parse_rhdn_results(html: &str) -> Vec<HackEntry> {
+    let mut out: Vec<HackEntry> = Vec::new();
+    let needle = "href=\"/";
+    let mut rest = html;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let Some(endq) = after.find('"') else { break };
+        let path = &after[..endq];
+        let tail = &after[endq + 1..];
+        rest = tail;
+        let id_part = path
+            .strip_prefix("translations/")
+            .or_else(|| path.strip_prefix("hacks/"));
+        let Some(idp) = id_part else { continue };
+        let digits: String =
+            idp.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() || !idp[digits.len()..].starts_with('/') {
+            continue;
+        }
+        let url = format!("https://www.romhacking.net/{path}");
+        if out.iter().any(|e| e.url == url) {
+            continue;
+        }
+        // Anchor text runs to the closing </a>; drop the
+        // rest of the opening tag first, then any tags
+        // nested inside the text.
+        let Some(close) = tail.find("</a>") else { continue };
+        let inner = match tail[..close].find('>') {
+            Some(g) => &tail[g + 1..close],
+            None => &tail[..close],
+        };
+        let title = strip_tags(inner);
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.chars().count() > 2 {
+            out.push(HackEntry {
+                title: format!("{title} · RomHacking.net"),
+                url,
+            });
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
+}
+
+/// The AJAX answer is a JSON envelope whose "html" field
+/// holds the result rows (the keys are the contract in
+/// the site's own javascript: html, lastPage,
+/// cursor_prev, cursor_next). Pure — pinned by
+/// --selftest.
+fn parse_rhdn_ajax(text: &str) -> Vec<HackEntry> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(html) = v.get("html").and_then(|h| h.as_str()) else {
+        return Vec::new();
+    };
+    parse_rhdn_results(html)
+}
+
+/// Why a RHDN section search produced nothing.
+#[derive(Debug)]
+enum RhdnFail {
+    /// Cloudflare's managed challenge answered — the
+    /// site is bot-gated for this client right now.
+    Gated,
+    /// Anything else (offline, HTTP error, …).
+    Down(String),
+}
+
+/// Set when a hunt found the Cloudflare gate, so the
+/// window's wording can be honest about WHY RHDN
+/// contributed nothing. Reset at each search_rhdn_query.
+static RHDN_GATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn rhdn_was_gated() -> bool {
+    RHDN_GATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One GET the way the site expects it, with the
+/// challenge recognised on both the success and the
+/// HTTP-error path (Cloudflare serves the challenge as
+/// a 403, which ureq hands back as an Err).
+fn rhdn_fetch(
+    agent: &ureq::Agent,
+    url: &str,
+    ajax: bool,
+    cookie: Option<&str>,
+) -> Result<String, RhdnFail> {
+    let mut req = agent.get(url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36");
+    if ajax {
+        req = req.set("X-App-Ajax", "true");
+    }
+    if let Some(c) = cookie {
+        req = req.set("Cookie", c);
+    }
+    match req.call() {
+        Ok(resp) => {
+            let body = resp
+                .into_string()
+                .map_err(|e| RhdnFail::Down(e.to_string()))?;
+            if rhdn_is_challenge(&body) {
+                Err(RhdnFail::Gated)
+            } else {
+                Ok(body)
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            if rhdn_is_challenge(&body) {
+                Err(RhdnFail::Gated)
+            } else {
+                Err(RhdnFail::Down(format!("HTTP {code}")))
+            }
+        }
+        Err(e) => Err(RhdnFail::Down(e.to_string())),
+    }
+}
+
+/// Search ONE RHDN section ("translations" or "hacks")
+/// for a title: listing page first (form token + session
+/// cookie), then the AJAX results call the site's own
+/// javascript sends. Shape live-verified against the
+/// site's pages; the site is Cloudflare-gated today, so
+/// expect RhdnFail::Gated until that changes (see the
+/// section comment).
+fn rhdn_search_section(section: &str, q: &str) -> Result<Vec<HackEntry>, RhdnFail> {
+    let agent = http_agent(25);
+    let page_url = format!("https://www.romhacking.net/{section}/");
+    // Step 1: the listing page, for its form token and
+    // session cookie. (Done inline rather than via
+    // rhdn_fetch because the cookie rides the headers.)
+    let (shell, cookie) = match agent
+        .get(&page_url)
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36")
+        .call()
+    {
+        Ok(resp) => {
+            let cookie = resp
+                .header("set-cookie")
+                .and_then(|sc| sc.split(';').next())
+                .map(|s| s.to_string());
+            let body = resp
+                .into_string()
+                .map_err(|e| RhdnFail::Down(e.to_string()))?;
+            (body, cookie)
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            if rhdn_is_challenge(&body) {
+                return Err(RhdnFail::Gated);
+            }
+            return Err(RhdnFail::Down(format!("HTTP {code}")));
+        }
+        Err(e) => return Err(RhdnFail::Down(e.to_string())),
+    };
+    if rhdn_is_challenge(&shell) {
+        return Err(RhdnFail::Gated);
+    }
+    let token = parse_rhdn_token(&shell);
+    // Step 2: the AJAX results request, mirroring the
+    // site's serialized filter form.
+    let mut url = format!(
+        "https://www.romhacking.net/{section}/?page={section}&title={}&perpage=50&startpage=1",
+        url_encode(q)
+    );
+    if let Some(t) = &token {
+        url.push_str(&format!("&token={}", url_encode(t)));
+    }
+    let body = rhdn_fetch(&agent, &url, true, cookie.as_deref())?;
+    Ok(parse_rhdn_ajax(&body))
+}
+
+/// Search RomHacking.net for an already-cleaned query:
+/// translations first, then hacks.
+fn search_rhdn_query(q: &str) -> Vec<HackEntry> {
+    RHDN_GATED.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut out = Vec::new();
+    for section in ["translations", "hacks"] {
+        match rhdn_search_section(section, q) {
+            Ok(mut v) => out.append(&mut v),
+            Err(RhdnFail::Gated) => {
+                RHDN_GATED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(RhdnFail::Down(_)) => {}
+        }
+    }
+    out
+}
+
+static HUNT_RHDN_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Vec<HackEntry>>>,
+> = std::sync::OnceLock::new();
+
+/// Session-cached entry, mirroring search_plaza (§2.6):
+/// a second Find for the same game in the same run is
+/// instant and doesn't re-hit the site.
+fn search_rhdn(game: &Game) -> Vec<HackEntry> {
+    let key = hunt_cache_key(game);
+    if let Some(v) = session_cache_lookup(&HUNT_RHDN_CACHE, &key) {
+        return v;
+    }
+    let out = search_rhdn_query(&clean_game_name(&game.name));
+    session_cache_store(&HUNT_RHDN_CACHE, key, &out);
+    out
+}
+
 /// archive.org hunt for a CD-audio version of a game. Port
 /// of Python's `search_archive_msu`: Genesis accepts MSU /
 /// MD+ / MSU-MD titles, everything else MSU. The docs filter
@@ -7182,6 +7472,22 @@ fn search_zeldix(game: &Game) -> Vec<HackEntry> {
 /// the pack is torrent-only. Full research:
 /// SOURCES-PREP-REPORT-20261024.md + MINERVA-ADDENDUM.md
 /// (session-20261024/).
+///
+/// ROMHACKING.NET (romhacking.net), wired Nov 1 2026 on
+/// James's ask: the generic window's other hunt source —
+/// fan translations and hacks, searched with the same
+/// two requests the site's own pages make (the listing
+/// page for its form token + session cookie, then the
+/// AJAX results call its javascript sends). Entries ride
+/// the shared Download & Build chain; their pages carry
+/// no direct file link (the one download link leads to a
+/// human-verification page), so they land on the browser
+/// fallback by design. Measured live Nov 1 2026: the
+/// whole site sits behind a Cloudflare managed challenge
+/// for non-browser clients, so in-app search returns
+/// nothing today and says so honestly (the RHDN_GATED
+/// flag) instead of pretending no hacks exist. Research
+/// + fixtures: ~/workspace/emu-front-rust/romhacking/.
 ///
 /// Session-cached entry to the live hunt below (§2.6):
 /// a second Find for the same game in the same run is
@@ -9446,6 +9752,55 @@ fn download_and_build_msu(
     }
 }
 
+/// scheme://host of a URL — the base a root-relative
+/// link on that page resolves against.
+fn origin_of(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return String::new();
+    };
+    let rest = &url[i + 3..];
+    let end = rest.find('/').unwrap_or(rest.len());
+    url[..i + 3 + end].to_string()
+}
+
+/// The generic chain's page scan, lifted out pure: the
+/// first direct
+/// patch-file link on a hack entry page, with
+/// root-relative links resolved against the ENTRY's own
+/// origin (the scan used to hardcode RomHack Plaza's,
+/// which would have sent any other source's relative
+/// links to the wrong site). A "/patch/" path counts
+/// only when something file-like follows it — that is
+/// RomHack Plaza's file route, but RomHacking.net's nav
+/// also links a bare "/patch/" (its online-patcher TOOL
+/// page), which must never be mistaken for a file. None
+/// means the page offers no direct file: the caller's
+/// browser fallback is the route (RomHacking.net entries
+/// always land there — their one download link leads to
+/// a human-verification page, not a file). Pinned by
+/// --selftest; --plaza-probe and --rhdn-probe classify
+/// entry pages with it.
+fn direct_file_link(entry_url: &str, html: &str) -> Option<String> {
+    for part in html.split("href=\"").skip(1) {
+        let Some(end) = part.find('"') else { continue };
+        let href = &part[..end];
+        let lower = href.to_lowercase();
+        let after_patch = lower.split("/patch/").nth(1).unwrap_or("");
+        let is_file = (!after_patch.is_empty() && !after_patch.ends_with('/'))
+            || [".ips", ".ups", ".bps", ".zip", ".rar", ".7z"]
+                .iter()
+                .any(|x| lower.ends_with(x));
+        if is_file && (href.starts_with("http") || href.starts_with('/')) {
+            return Some(if href.starts_with("http") {
+                href.to_string()
+            } else {
+                format!("{}{href}", origin_of(entry_url))
+            });
+        }
+    }
+    None
+}
+
 fn download_and_build(
     game: &Game,
     entry: &HackEntry,
@@ -9460,24 +9815,7 @@ fn download_and_build(
         .map_err(|e| format!("Couldn't open the hack page: {e}"))?
         .into_string()
         .map_err(|e| e.to_string())?;
-    let mut file_url: Option<String> = None;
-    for part in html.split("href=\"").skip(1) {
-        let Some(end) = part.find('"') else { continue };
-        let href = &part[..end];
-        let lower = href.to_lowercase();
-        let is_file = lower.contains("/patch/")
-            || [".ips", ".ups", ".bps", ".zip", ".rar", ".7z"]
-                .iter()
-                .any(|x| lower.ends_with(x));
-        if is_file && (href.starts_with("http") || href.starts_with('/')) {
-            file_url = Some(if href.starts_with("http") {
-                href.to_string()
-            } else {
-                format!("https://romhackplaza.org{href}")
-            });
-            break;
-        }
-    }
+    let file_url = direct_file_link(&entry.url, &html);
     let work = std::env::temp_dir().join(format!("efr-hack-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&work);
     let payload: PathBuf = match file_url {
@@ -11168,7 +11506,7 @@ struct HackState {
     building: bool,
     /// true when this window came from the "Find MSU-1 / MD+
     /// version..." button (MSU search + chain), false for the
-    /// generic RomHack Plaza window.
+    /// generic hacks window (RomHack Plaza + RomHacking.net).
     msu: bool,
 }
 
@@ -11269,7 +11607,7 @@ Formats & data (thank you):
 • UPS and BPS patch formats — by Near (byuu)
 • Box art — the libretro-thumbnails project (libretro contributors)
 • Cheat codes — the libretro-database project
-• ROM hack listings & files — RomHack Plaza and the hack authors
+• ROM hack listings & files — RomHack Plaza, RomHacking.net and the hack authors
 • MSU-1 patch index — Zeldix (zeldix.net) and its thread authors
 • MD+ / MSU-1 patch repos — the patch authors on GitHub (infinest and others)
 • MD+ pack mirror — the MiNERVA Archive (the community rescue of Myrient) and the Complete Sega MD+ Collection contributors
@@ -14053,14 +14391,15 @@ impl Proto {
         self.hacks = Some(HackState {
             game: game.clone(),
             entries: None,
-            status: "Searching RomHack Plaza…".into(),
+            status: "Searching RomHack Plaza + RomHacking.net…".into(),
             building: false,
             msu: false,
         });
         let tx = self.work_tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            let entries = search_plaza(&game);
+            let mut entries = search_plaza(&game);
+            entries.extend(search_rhdn(&game));
             let _ = tx.send(WorkMsg::Hacks(entries));
             ctx2.request_repaint();
         });
@@ -14299,8 +14638,10 @@ impl Proto {
                                 } else {
                                     "No MSU-1 version found online for this game (MSU-1 is mainly a Super Nintendo feature).".into()
                                 }
+                            } else if rhdn_was_gated() {
+                                "No hacks found on RomHack Plaza for this game — and RomHacking.net couldn't be searched: it's behind a bot check (Cloudflare) right now. It opens fine in your browser.".into()
                             } else {
-                                "No hacks found on RomHack Plaza for this game."
+                                "No hacks found on RomHack Plaza or RomHacking.net for this game."
                                     .into()
                             }
                         } else if st.msu {
@@ -15078,7 +15419,7 @@ impl Proto {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Patches build a NEW file in Hacked ROMs — your original ROM is never touched. Some Plaza entries open in your browser; download the file there and EmuFront picks it up automatically.",
+                            "Patches build a NEW file in Hacked ROMs — your original ROM is never touched. Some entries open in your browser instead of downloading directly (RomHacking.net's always do — its downloads ask you to prove you're human); grab the file there and EmuFront picks it up automatically.",
                         )
                         .size(11.5)
                         .color(TEXT_DIM),
@@ -17593,6 +17934,70 @@ fn run_music_probe(dir: &Path) -> i32 {
 }
 
 fn main() {
+
+    if let Some(pos) = std::env::args().position(|a| a == "--rhdn-probe") {
+        // RomHacking.net hunt diagnostics (Nov 1 2026):
+        // per section, the live outcome of the same
+        // search the Hacks & patches window runs —
+        // entries plus, for up to 12 of them, what the
+        // shared chain's page scan makes of the entry
+        // page (FILE = a direct link the chain would
+        // fetch itself; BROWSER = no direct link, the
+        // browser fallback's clientele — RHDN's expected
+        // class, since its download endpoint is a
+        // human-verification page), or the honest GATED
+        // verdict when Cloudflare's managed challenge is
+        // what answers. Changes nothing; safe any time.
+        let q = std::env::args()
+            .nth(pos + 1)
+            .unwrap_or_else(|| "Final Fantasy".to_string());
+        println!("RHDN-PROBE query: {q:?}");
+        let agent = http_agent(25);
+        for section in ["translations", "hacks"] {
+            match rhdn_search_section(section, &q) {
+                Ok(entries) => {
+                    println!("[{section}] {} entr(ies)", entries.len());
+                    for e in entries.iter().take(12) {
+                        let class = match agent
+                            .get(&e.url)
+                            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0 Safari/537.36")
+                            .call()
+                        {
+                            Ok(resp) => {
+                                let body = resp.into_string().unwrap_or_default();
+                                if rhdn_is_challenge(&body) {
+                                    "GATED (challenge on the entry page)".to_string()
+                                } else if let Some(u) =
+                                    direct_file_link(&e.url, &body)
+                                {
+                                    format!("FILE {u}")
+                                } else {
+                                    "BROWSER (no direct file link)".to_string()
+                                }
+                            }
+                            Err(ureq::Error::Status(code, resp)) => {
+                                let body = resp.into_string().unwrap_or_default();
+                                if rhdn_is_challenge(&body) {
+                                    "GATED (challenge on the entry page)".to_string()
+                                } else {
+                                    format!("HTTP {code}")
+                                }
+                            }
+                            Err(err) => format!("UNREACHABLE {err}"),
+                        };
+                        println!("  {} -> {} [{class}]", e.title, e.url);
+                    }
+                }
+                Err(RhdnFail::Gated) => {
+                    println!("[{section}] GATED — Cloudflare's managed challenge answered; the site is bot-checked for this client right now (no bypass attempted).");
+                }
+                Err(RhdnFail::Down(e)) => {
+                    println!("[{section}] UNREACHABLE — {e}");
+                }
+            }
+        }
+        return;
+    }
     if let Some(pos) = std::env::args().position(|a| a == "--plaza-probe") {
         // With a query argument, the probe classifies the
         // search's Plaza entries by what the v1.06 link
@@ -18342,6 +18747,98 @@ fn main() {
         let mv_ga2 = filter_minerva_index(&mv_rows, "Golden Axe II");
         assert_eq!(mv_ga2.len(), 1);
         assert!(mv_ga2[0].title.contains("Golden Axe II"));
+        // RomHacking.net hunt (wired Nov 1 2026): the
+        // parsers against REAL material captured from the
+        // site — result rows from Wayback captures of the
+        // server-rendered results table (Jan 2024
+        // translations + Jan 2025 hacks listings, trimmed
+        // to the title cells; full pages in
+        // ~/workspace/emu-front-rust/romhacking/fixtures-src/).
+        // The /translations/ nav anchor rides along to pin
+        // the no-id filter.
+        let rhdn_rows = r##"<tr class="even"><td class="col_1 Title"><a href="/translations/7156/">HEIWA Pachinko World 64</a></td></tr><tr class="odd"><td class="col_1 Title"><a href="/translations/2019/">.hack//LINK</a></td></tr><tr class="even"><td class="col_1 Title"><a href="/hacks/8858/">Final Fantasy IV - Ultima Plus</a></td></tr><tr class="odd"><td class="col_1 Title"><a href="/hacks/8857/">The Legend of Zelda The Hunter&#039;s Song</a></td></tr><a href="/translations/">Translations</a>"##;
+        let rhdn_parsed = parse_rhdn_results(rhdn_rows);
+        assert_eq!(rhdn_parsed.len(), 4);
+        assert_eq!(
+            rhdn_parsed[0].title,
+            "HEIWA Pachinko World 64 · RomHacking.net"
+        );
+        assert_eq!(
+            rhdn_parsed[0].url,
+            "https://www.romhacking.net/translations/7156/"
+        );
+        assert_eq!(rhdn_parsed[1].title, ".hack//LINK · RomHacking.net");
+        assert_eq!(
+            rhdn_parsed[2].url,
+            "https://www.romhacking.net/hacks/8858/"
+        );
+        assert_eq!(
+            rhdn_parsed[3].title,
+            "The Legend of Zelda The Hunter's Song · RomHacking.net"
+        );
+        // the AJAX envelope (keys per the site's own
+        // javascript) parses to the same rows
+        let rhdn_env = serde_json::json!({
+            "html": rhdn_rows, "lastPage": 3,
+            "cursor_prev": "", "cursor_next": "abc"
+        })
+        .to_string();
+        assert_eq!(parse_rhdn_ajax(&rhdn_env).len(), 4);
+        assert!(parse_rhdn_ajax("not json").is_empty());
+        assert!(parse_rhdn_ajax("{}").is_empty());
+        // the listing page's hidden form token (the real
+        // tag, captured from the Oct 2026 listing page)
+        assert_eq!(
+            parse_rhdn_token(r#"<input type="hidden" name="token" id="token"  value="6ca5b8658f703fef28f4714a675ee3117fb092811279379ba928aca93f9a0878">"#),
+            Some(
+                "6ca5b8658f703fef28f4714a675ee3117fb092811279379ba928aca93f9a0878"
+                    .to_string()
+            )
+        );
+        assert_eq!(parse_rhdn_token("<form></form>"), None);
+        // Cloudflare's challenge (the real page served to
+        // non-browser clients on Nov 1 2026, trimmed to
+        // its two markers) is recognised; real content is
+        // not
+        let rhdn_chal = r##"<title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>"##;
+        assert!(rhdn_is_challenge(rhdn_chal));
+        assert!(!rhdn_is_challenge(rhdn_rows));
+        // the shared chain's page scan on a REAL RHDN
+        // entry page (id 5555, excerpts): the nav's bare
+        // "/patch/" tool link is NOT a file, and its only
+        // download link leads to the human-verification
+        // endpoint — the scan must find NO direct file,
+        // so the entry belongs to the browser fallback
+        let rhdn_entry = r##"<li><a href="/patch/">Online ROM Patcher</a></li><tr><th>Patch Version</th><td><a href="/download/translations/5555/">1.0</a></td></tr>"##;
+        assert_eq!(
+            direct_file_link(
+                "https://www.romhacking.net/translations/5555/",
+                rhdn_entry
+            ),
+            None
+        );
+        // …and a relative file link resolves against the
+        // ENTRY's origin, whichever source it came from
+        // (Plaza behavior unchanged by the generalisation)
+        assert_eq!(
+            direct_file_link(
+                "https://romhackplaza.org/hacks/chrono/",
+                r#"<a href="/patch/ct.ips">Get</a>"#
+            ),
+            Some("https://romhackplaza.org/patch/ct.ips".to_string())
+        );
+        assert_eq!(
+            direct_file_link(
+                "https://www.romhacking.net/translations/1/",
+                r#"<a href="/files/x.zip">Get</a>"#
+            ),
+            Some("https://www.romhacking.net/files/x.zip".to_string())
+        );
+        assert_eq!(
+            origin_of("https://www.romhacking.net/translations/5555/"),
+            "https://www.romhacking.net"
+        );
+
         assert_eq!(filter_minerva_index(&mv_rows, "OutRun").len(), 1);
         assert!(filter_minerva_index(&mv_rows, "Phantasy Star III").is_empty());
         assert_eq!(
