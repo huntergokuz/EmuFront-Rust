@@ -2447,6 +2447,14 @@ const EMU_TAB_SPECS: &[EmuTabSpec] = &[
         systems: &["Commodore Amiga"],
         arg_game: Some("AmigaVision (AGS)"),
     },
+    EmuTabSpec {
+        key: "DOSBox-X",
+        label: "DOSBox-X",
+        blurb: "DOS emulator",
+        frag: "DOSBox-X",
+        systems: &["DOS"],
+        arg_game: None,
+    },
 ];
 
 /// The standalone profiles that could BE this emulator,
@@ -2648,6 +2656,126 @@ fn run_emulator_exe(label: &str, path: &str, args: &[String]) -> Result<String, 
     cmd.spawn()
         .map(|_| format!("▶ {label} started — its window should open on this PC."))
         .map_err(|e| format!("⚠ Couldn't start {label} ({path}): {e}"))
+}
+
+// ---------------- DOSBox-X as a DOS emulator option ------
+// James's ask (Oct 31): DOSBox-X selectable for DOS games,
+// alongside whatever DOSBox profile a config already
+// carries. The shared config is Python's schema and never
+// gains Rust-only profiles, so EmuFront SYNTHESIZES the
+// DOSBox-X profile in memory at library load: when an
+// install resolves — the user's remembered Emulators-tab
+// pick first (emu_overrides, the Oct 24 fallback rule),
+// then the standard install locations — a profile named
+// "DOSBox-X" for system "DOS" joins the loaded list.
+// Nothing is written anywhere: the config on disk keeps
+// exactly the profiles it had, the Manage Emulators
+// editor (which reads the raw file) never sees the
+// synthesized entry, the startup snapshot stores the raw
+// list too, and a config that defines its own DOSBox-X
+// profile keeps it — the user's own wins, no duplicate.
+//
+// The launch line is vanilla DOSBox's, unchanged: the
+// game file goes in quoted as the positional argument
+// and -exit quits the emulator when the game ends.
+// DOSBox-X takes both shapes a DOS entry can be — a
+// program (.exe/.bat/.com: its folder is mounted and
+// the program runs) and a .conf (its [autoexec] runs) —
+// and because launches start the emulator from its own
+// folder (launch_with_started), a portable DOSBox-X
+// finds the dosbox-x.conf beside its exe, same as a
+// vanilla DOSBox finds dosbox.conf.
+
+/// The Emulators-tab key, and the synthesized profile's
+/// name, for DOSBox-X.
+const DOSBOX_X_KEY: &str = "DOSBox-X";
+/// The DOS system name in the library.
+const DOS_SYSTEM: &str = "DOS";
+/// The synthesized profile's args template (see above).
+const DOSBOX_X_ARGS: &str = "\"{rom}\" -exit";
+
+/// Where a DOSBox-X install can live, best first: the
+/// installer's own default folder on either fixed
+/// drive, then the Program Files homes. Pure data —
+/// existence is the caller's injected check, so
+/// --selftest pins the resolution without a real disk.
+fn dosbox_x_candidates() -> Vec<String> {
+    if cfg!(windows) {
+        let mut out = vec![
+            r"C:\DOSBox-X\dosbox-x.exe".to_string(),
+            r"D:\DOSBox-X\dosbox-x.exe".to_string(),
+        ];
+        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(var) {
+                if !pf.trim().is_empty() {
+                    out.push(format!(r"{pf}\DOSBox-X\dosbox-x.exe"));
+                }
+            }
+        }
+        out
+    } else {
+        vec![
+            "/usr/bin/dosbox-x".to_string(),
+            "/usr/local/bin/dosbox-x".to_string(),
+        ]
+    }
+}
+
+/// Resolve the DOSBox-X executable: the user's
+/// remembered pick when the file is still there, else
+/// the first candidate that exists. A stale pick falls
+/// through to the candidates instead of dead-ending —
+/// the Emulators tab's own precedence rule. Pure.
+fn dosbox_x_resolve(
+    manual: Option<&str>,
+    candidates: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(m) = manual {
+        if !m.trim().is_empty() && exists(m) {
+            return Some(m.to_string());
+        }
+    }
+    candidates.iter().find(|c| exists(c)).cloned()
+}
+
+/// The synthesized DOSBox-X profile for one resolved
+/// executable path.
+fn dosbox_x_profile(path: &str) -> Profile {
+    Profile {
+        name: DOSBOX_X_KEY.to_string(),
+        path: path.to_string(),
+        core: String::new(),
+        system: DOS_SYSTEM.to_string(),
+        args: DOSBOX_X_ARGS.to_string(),
+    }
+}
+
+/// Join the synthesized DOSBox-X profile to a freshly
+/// loaded profile list (see the section head). Returns
+/// the appended path, or None when the config already
+/// carries a DOSBox-X profile of its own or no install
+/// resolves. Callers pass a FRESH load (raw config
+/// contents); the one caller that re-runs this on a
+/// live list (the Emulators-tab pick) removes the
+/// previously appended entry first — the App tracks it
+/// in dosbox_x_auto — so a changed pick never
+/// duplicates. Pure but for the injected `exists`.
+fn dosbox_x_augment(
+    profiles: &mut Vec<Profile>,
+    manual: Option<&str>,
+    candidates: &[String],
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if profiles
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(DOSBOX_X_KEY))
+    {
+        return None;
+    }
+    let path = dosbox_x_resolve(manual, candidates, exists)?;
+    profiles.push(dosbox_x_profile(&path));
+    Some(path)
 }
 
 // ---------------- RetroArch channel (Nightly / Stable) ----------------
@@ -3918,8 +4046,69 @@ fn ra_running() -> bool {
         .unwrap_or(false)
 }
 
-/// (download url, version label) for the newest build of a channel.
-fn ra_remote(channel: &str) -> Option<(String, String)> {
+/// Why a buildbot lookup produced nothing: the server could not be
+/// reached at all, or it answered but its listing held no parseable
+/// version. The two cases must not be conflated — when buildbot's
+/// /stable/ page switched to absolute hrefs, the old parser read a
+/// healthy page as a dead connection for months.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RaRemoteErr {
+    Unreachable,
+    Unparseable,
+}
+
+/// Newest stable RetroArch version named by a buildbot /stable/
+/// listing, or None when the page names none. The listing has worn
+/// two href shapes — relative ("1.22.2/") and absolute
+/// ("/stable/1.22.2/", the current h5ai page) — so the version is
+/// read from the LAST path segment of every href, never from a
+/// fixed position. A segment only counts when it is strictly a
+/// version: dot-separated, every part a nonempty run of digits, at
+/// least two parts — so "..", "altstore.json", favicons and the
+/// h5ai asset paths can never pose as versions. The winner is the
+/// numeric maximum (ver_is_newer), never the last line: the listing
+/// sorts lexicographically, which parks the whole 1.9.x line BELOW
+/// 1.22.x. Pure — --selftest pins both href shapes with fixtures
+/// shaped like the live page (captured 2026-11-01).
+fn ra_parse_stable_listing(text: &str) -> Option<String> {
+    let mut best: Vec<u64> = vec![];
+    let mut best_s = String::new();
+    for part in text.split("href=\"").skip(1) {
+        let Some(endq) = part.find('"') else { continue };
+        let href = &part[..endq];
+        let seg = href
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let seg_parts: Vec<&str> = seg.split('.').collect();
+        let strict = seg_parts.len() >= 2
+            && seg_parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if !strict {
+            continue;
+        }
+        let nums = ver_tuple(seg);
+        if ver_is_newer(&nums, &best) {
+            best = nums;
+            best_s = seg.to_string();
+        }
+    }
+    if best_s.is_empty() {
+        None
+    } else {
+        Some(best_s)
+    }
+}
+
+/// (download url, version label) for the newest build of a channel,
+/// or the reason there is nothing to offer: a caller that surfaces
+/// a message uses it to tell a dead connection from a listing it
+/// could not read (RaRemoteErr).
+fn ra_remote_detailed(
+    channel: &str,
+) -> Result<(String, String), RaRemoteErr> {
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
         .build();
@@ -3927,28 +4116,12 @@ fn ra_remote(channel: &str) -> Option<(String, String)> {
         let text = agent
             .get("https://buildbot.libretro.com/stable/")
             .call()
-            .ok()?
+            .map_err(|_| RaRemoteErr::Unreachable)?
             .into_string()
-            .ok()?;
-        let mut best: Vec<u32> = vec![];
-        let mut best_s = String::new();
-        for part in text.split("href=\"") {
-            if let Some(end) = part.find('/') {
-                let cand = &part[..end];
-                let nums: Vec<u32> = cand
-                    .split('.')
-                    .filter_map(|x| x.parse::<u32>().ok())
-                    .collect();
-                if nums.len() >= 2 && nums > best {
-                    best = nums;
-                    best_s = cand.to_string();
-                }
-            }
-        }
-        if best_s.is_empty() {
-            return None;
-        }
-        Some((
+            .map_err(|_| RaRemoteErr::Unreachable)?;
+        let best_s = ra_parse_stable_listing(&text)
+            .ok_or(RaRemoteErr::Unparseable)?;
+        Ok((
             format!(
                 "https://buildbot.libretro.com/stable/{best_s}/windows/x86_64/RetroArch.7z"
             ),
@@ -3958,12 +4131,15 @@ fn ra_remote(channel: &str) -> Option<(String, String)> {
         let url =
             "https://buildbot.libretro.com/nightly/windows/x86_64/RetroArch.7z"
                 .to_string();
-        let resp = agent.head(&url).call().ok()?;
+        let resp = agent
+            .head(&url)
+            .call()
+            .map_err(|_| RaRemoteErr::Unreachable)?;
         let label = resp
             .header("last-modified")
             .unwrap_or("latest")
             .to_string();
-        Some((url, format!("nightly ({label})")))
+        Ok((url, format!("nightly ({label})")))
     }
 }
 
@@ -3971,9 +4147,16 @@ fn ra_remote(channel: &str) -> Option<(String, String)> {
 /// Blocking — call from a worker thread.
 fn ra_ensure(channel: &str) -> String {
     let (have_ch, have_label) = ra_stamp();
-    let Some((url, label)) = ra_remote(channel) else {
-        return "RetroArch: couldn't reach buildbot — keeping current build"
-            .to_string();
+    let (url, label) = match ra_remote_detailed(channel) {
+        Ok(v) => v,
+        Err(RaRemoteErr::Unparseable) => {
+            return "RetroArch: buildbot answered, but its listing couldn't be parsed — keeping current build"
+                .to_string();
+        }
+        Err(RaRemoteErr::Unreachable) => {
+            return "RetroArch: couldn't reach buildbot — keeping current build"
+                .to_string();
+        }
     };
     if have_ch == channel && have_label == label {
         return format!("RetroArch {label} — already the latest");
@@ -11242,6 +11425,10 @@ struct Proto {
     folder_msg: String,
     show_emu_tab: bool,
     emu_tab_status: String,
+    /// The DOSBox-X path the synthesized DOS profile was
+    /// appended with (see dosbox_x_augment), so an
+    /// Emulators-tab pick can swap that entry in place.
+    dosbox_x_auto: Option<String>,
     hacks: Option<HackState>,
     enhanced_catalog: Option<EnhCatalogState>,
     cheats: Option<CheatState>,
@@ -11369,6 +11556,7 @@ impl Proto {
             folder_msg: String::new(),
             show_emu_tab: false,
             emu_tab_status: String::new(),
+            dosbox_x_auto: None,
             hacks: None,
             enhanced_catalog: None,
             cheats: None,
@@ -11389,6 +11577,25 @@ impl Proto {
         }
     }
 
+    /// Fold the synthesized DOSBox-X profile (see the
+    /// DOSBox-X section) into a freshly loaded profile
+    /// list, remembering the appended path so an
+    /// Emulators-tab pick can swap the entry in place.
+    fn apply_dosbox_x(&mut self, profiles: &mut Vec<Profile>) {
+        let manual = self
+            .settings
+            .emu_overrides
+            .get(DOSBOX_X_KEY)
+            .map(|s| s.as_str());
+        let exists = |p: &str| Path::new(p).is_file();
+        self.dosbox_x_auto = dosbox_x_augment(
+            profiles,
+            manual,
+            &dosbox_x_candidates(),
+            &exists,
+        );
+    }
+
     /// The loader thread delivered the library: swap it
     /// in and say so, in the status line's long-standing
     /// format.
@@ -11396,7 +11603,9 @@ impl Proto {
         let n = data.games.len();
         self.systems = data.derived.systems.clone();
         self.games = data.games;
-        self.profiles = data.profiles;
+        let mut profiles = data.profiles;
+        self.apply_dosbox_x(&mut profiles);
+        self.profiles = profiles;
         self.derived = data.derived;
         self.load_ms = data.load_ms;
         self.status = format!("Loaded {n} games in {:.0} ms", data.load_ms);
@@ -12266,7 +12475,9 @@ impl Proto {
         );
         std::thread::spawn(move || persist_snapshot(&snap));
         self.games = l.games;
-        self.profiles = l.profiles;
+        let mut profiles = l.profiles;
+        self.apply_dosbox_x(&mut profiles);
+        self.profiles = profiles;
         self.systems = derived.systems.clone();
         self.derived = derived;
         self.load_ms = l.load_ms;
@@ -15304,6 +15515,22 @@ impl Proto {
                             .emu_overrides
                             .insert(spec.key.to_string(), picked.clone());
                         save_settings(&self.settings);
+                        if spec.key == DOSBOX_X_KEY {
+                            // The pick feeds the synthesized
+                            // DOS profile: swap the appended
+                            // entry for the new resolution in
+                            // place, so DOS games see the pick
+                            // without waiting for a reload.
+                            if let Some(old) = self.dosbox_x_auto.take() {
+                                self.profiles.retain(|p| {
+                                    !(p.name == DOSBOX_X_KEY && p.path == old)
+                                });
+                            }
+                            let mut profiles =
+                                std::mem::take(&mut self.profiles);
+                            self.apply_dosbox_x(&mut profiles);
+                            self.profiles = profiles;
+                        }
                         let msg = format!(
                             "✔ {} will now start from your pick: {picked}",
                             spec.label
@@ -18353,10 +18580,10 @@ fn main() {
             system: system.to_string(),
             args: String::new(),
         };
-        assert_eq!(EMU_TAB_SPECS.len(), 4);
+        assert_eq!(EMU_TAB_SPECS.len(), 5);
         assert_eq!(
             EMU_TAB_SPECS.iter().map(|s| s.key).collect::<Vec<_>>(),
-            vec!["PCSX2", "Dolphin", "DuckStation", "AmigaVision"]
+            vec!["PCSX2", "Dolphin", "DuckStation", "AmigaVision", "DOSBox-X"]
         );
         // only the AmigaVision row carries a launch
         // argument; the original three stay arg-free
@@ -18515,6 +18742,100 @@ fn main() {
             Some("D:\\mine\\pcsx2.exe")
         );
         assert!(parse_emu_overrides(&serde_json::json!({})).is_empty());
+        // ---- DOSBox-X (Oct 31): the fifth tab row is a
+        // bare-program row; the synthesized DOS profile
+        // resolves pick > candidates in order, a stale
+        // pick falling through; augment appends it beside
+        // a config's own DOSBox without displacing it,
+        // leaves a config-defined DOSBox-X alone, and is
+        // a no-op when nothing resolves.
+        assert_eq!(EMU_TAB_SPECS[4].key, "DOSBox-X");
+        assert!(EMU_TAB_SPECS[4].arg_game.is_none());
+        let dbx_cands = vec![
+            "C:\\DOSBox-X\\dosbox-x.exe".to_string(),
+            "D:\\DOSBox-X\\dosbox-x.exe".to_string(),
+        ];
+        assert_eq!(
+            dosbox_x_resolve(
+                Some("E:\\mine\\dosbox-x.exe"),
+                &dbx_cands,
+                &all_exist
+            ),
+            Some("E:\\mine\\dosbox-x.exe".to_string())
+        );
+        assert_eq!(
+            dosbox_x_resolve(
+                Some("E:\\gone\\dosbox-x.exe"),
+                &dbx_cands,
+                &only("D:\\DOSBox-X\\dosbox-x.exe")
+            ),
+            Some("D:\\DOSBox-X\\dosbox-x.exe".to_string())
+        );
+        assert_eq!(dosbox_x_resolve(None, &dbx_cands, &none_exist), None);
+        let dbx_game = Game {
+            name: "Test Game".to_string(),
+            path: "C:\\games\\test\\TEST.EXE".to_string(),
+            system: "DOS".to_string(),
+            emulator: String::new(),
+            emulator_locked: false,
+            patch: String::new(),
+            cheats_text: String::new(),
+            cheats_enabled: false,
+        };
+        let mut dbx_profs = vec![mk_profile(
+            "DOSBox",
+            "C:\\dosbox\\dosbox.exe",
+            "",
+            "DOS",
+        )];
+        let dbx_added = dosbox_x_augment(
+            &mut dbx_profs,
+            None,
+            &dbx_cands,
+            &only("C:\\DOSBox-X\\dosbox-x.exe"),
+        );
+        assert_eq!(dbx_added.as_deref(), Some("C:\\DOSBox-X\\dosbox-x.exe"));
+        assert_eq!(dbx_profs.len(), 2);
+        assert_eq!(dbx_profs[1].name, "DOSBox-X");
+        assert_eq!(dbx_profs[1].system, "DOS");
+        assert_eq!(dbx_profs[1].core, "");
+        assert_eq!(dbx_profs[1].args, "\"{rom}\" -exit");
+        // the config's own DOSBox stays the DOS default
+        // (config order) — DOSBox-X rides alongside
+        assert_eq!(
+            pick_profile(&dbx_game, &dbx_profs).map(|p| p.name.as_str()),
+            Some("DOSBox")
+        );
+        // ...and DOSBox-X is the pick when it stands alone
+        let dbx_only = vec![dbx_profs[1].clone()];
+        assert_eq!(
+            pick_profile(&dbx_game, &dbx_only).map(|p| p.name.as_str()),
+            Some("DOSBox-X")
+        );
+        // a config-defined DOSBox-X is never duplicated
+        let mut dbx_own = vec![mk_profile(
+            "DOSBox-X",
+            "E:\\x\\dosbox-x.exe",
+            "",
+            "DOS",
+        )];
+        assert_eq!(
+            dosbox_x_augment(&mut dbx_own, None, &dbx_cands, &all_exist),
+            None
+        );
+        assert_eq!(dbx_own.len(), 1);
+        // nothing detected: the list is untouched
+        let mut dbx_plain = vec![mk_profile(
+            "DOSBox",
+            "C:\\dosbox\\dosbox.exe",
+            "",
+            "DOS",
+        )];
+        assert_eq!(
+            dosbox_x_augment(&mut dbx_plain, None, &dbx_cands, &none_exist),
+            None
+        );
+        assert_eq!(dbx_plain.len(), 1);
         // ---- v1.04 (perf Slice 1 + AmigaVision row).
         // LRU ledger: eviction is least-recently-used
         // first, a read counts as use, the byte
@@ -19668,6 +19989,40 @@ fn main() {
             new_indices(&games, &d, &lowers, "", 900 + NEW_WEEK_SECS + 1),
             Vec::<usize>::new()
         );
+        // RetroArch stable listing parser: both href shapes the
+        // buildbot page has worn, the numeric (not listing) order,
+        // and junk that must never pose as a version. The absolute
+        // fixture is shaped like the live h5ai page (2026-11-01),
+        // whose lexicographic order parks the 1.9.x line last.
+        let ra_abs = concat!(
+            "<a href=\"..\">..</a>",
+            "<a href=\"/stable/1.10.0/\">1.10.0</a>",
+            "<a href=\"/stable/1.22.0/\">1.22.0</a>",
+            "<a href=\"/stable/1.22.2/\">1.22.2</a>",
+            "<a href=\"/stable/1.9.0/\">1.9.0</a>",
+            "<a href=\"/stable/1.9.14/\">1.9.14</a>",
+            "<a href=\"/stable/altstore.json\">altstore.json</a>",
+            "<a href=\"/_h5ai/public/css/styles.css\">x</a>",
+        );
+        assert_eq!(ra_parse_stable_listing(ra_abs).as_deref(), Some("1.22.2"));
+        let ra_rel = concat!(
+            "<a href=\"../\">../</a>",
+            "<a href=\"1.21.0/\">1.21.0</a>",
+            "<a href=\"1.22.1/\">1.22.1</a>",
+            "<a href=\"1.9.14/\">1.9.14</a>",
+        );
+        assert_eq!(ra_parse_stable_listing(ra_rel).as_deref(), Some("1.22.1"));
+        // Junk-only and empty pages name no version at all.
+        assert_eq!(ra_parse_stable_listing(""), None);
+        assert_eq!(
+            ra_parse_stable_listing("<a href=\"/stable/altstore.json\">a</a>"),
+            None
+        );
+        // Two-part versions still count, as they did pre-h5ai.
+        assert_eq!(
+            ra_parse_stable_listing("<a href=\"/stable/1.22/\">x</a>").as_deref(),
+            Some("1.22")
+        );
         // formatters.
         assert_eq!(fmt_playtime(0), "0s");
         assert_eq!(fmt_playtime(59), "59s");
@@ -20043,9 +20398,10 @@ fn main() {
         let (ch, label) = ra_stamp();
         println!("settings channel={} ask={}", st.ra_channel, st.ra_ask);
         println!("stamp channel={} label={}", ch, label);
-        match ra_remote(&st.ra_channel) {
-            Some((url, l)) => println!("remote label={} url={}", l, url),
-            None => println!("remote unreachable"),
+        match ra_remote_detailed(&st.ra_channel) {
+            Ok((url, l)) => println!("remote label={} url={}", l, url),
+            Err(RaRemoteErr::Unparseable) => println!("remote unparseable"),
+            Err(RaRemoteErr::Unreachable) => println!("remote unreachable"),
         }
         println!("ra_running={}", ra_running());
         return;
@@ -20070,13 +20426,30 @@ fn main() {
     // launch-one probe: --launch-one "<name fragment>" "<profile
     // fragment>" runs launch_with() — the exact code path the
     // panel's LAUNCH button uses — against a named profile.
+    // The profile list gets the panel's own DOSBox-X fold-in
+    // (the raw config never carries that synthesized entry),
+    // so a DOS game can be launch-probed through DOSBox-X too.
     if let Some(pos) = std::env::args().position(|a| a == "--launch-one") {
         let frag = std::env::args().nth(pos + 1).unwrap_or_default();
         let pfrag = std::env::args()
             .nth(pos + 2)
             .unwrap_or_default()
             .to_lowercase();
-        let (games, profiles, _ms) = load_library();
+        let (games, mut profiles, _ms) = load_library();
+        {
+            let st = load_settings();
+            let manual = st
+                .emu_overrides
+                .get(DOSBOX_X_KEY)
+                .map(|s| s.as_str());
+            let exists = |p: &str| Path::new(p).is_file();
+            dosbox_x_augment(
+                &mut profiles,
+                manual,
+                &dosbox_x_candidates(),
+                &exists,
+            );
+        }
         let fl = frag.to_lowercase();
         let g = games
             .iter()
