@@ -1,7 +1,8 @@
 name: build
 
 # EmuFront's build shop: every push and PR builds the Windows
-# binary on a free runner and runs the built-in self-test suite.
+# and Linux binaries on free runners and runs the built-in
+# self-test suite on each.
 on:
   push:
   pull_request:
@@ -32,3 +33,26 @@ jobs:
 
       - name: Self-tests
         run: .\target\release\EmuFrontRust.exe --selftest
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        # libxkbcommon-x11 is the one hard runtime dependency
+        # (winit dlopens it); the -dev package covers the
+        # build, p7zip provides 7z for archive handling, and
+        # zenity backs the native file dialogs.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-0 libxkbcommon-dev p7zip-full zenity
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Self-tests
+        run: ./target/release/EmuFrontRust --selftest

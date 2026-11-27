@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=EmuFront
+Comment=Browse and launch your game library
+Exec=EmuFrontRust
+Icon=emufront
+Terminal=false
+Categories=Game;Utility;
+Keywords=emulator;retro;games;library;

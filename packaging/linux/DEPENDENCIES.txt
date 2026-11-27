@@ -1,0 +1,25 @@
+EmuFront Rust — Linux runtime dependencies
+============================================
+
+Required:
+  libxkbcommon-x11-0   The X11 keyboard library winit loads at
+                       startup. Without it the app cannot open
+                       a window. (Debian/Ubuntu package name;
+                       Fedora: libxkbcommon-x11, Arch: libxkbcommon-x11.)
+
+Optional (features degrade gracefully without them):
+  p7zip-full (7z)      Extracting downloaded patches, hacks and
+                       texture packs. Without it, downloads still
+                       land but cannot be unpacked automatically.
+  zenity               Native file/folder picker dialogs.
+       — or —          If zenity is missing, kdialog (KDE) is
+  kdialog              tried instead. With neither installed,
+                       the Browse buttons simply do nothing.
+  alsa-lib / pipewire  Soundtrack playback (rodio). Playback
+                       failures never block launching games.
+
+Not included, by design:
+  No emulators and no game ROMs are bundled. EmuFront only
+  points at the emulators you already have installed (or, at
+  your request, downloads one from its official site as its
+  own standalone install) and launches your own games.
