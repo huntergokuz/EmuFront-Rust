@@ -2803,6 +2803,86 @@ fn settings_path() -> PathBuf {
     exe_dir().join("emufront_rust.json")
 }
 
+// ---------------- platform paths (Stage 2 item 4) ----------------
+// Home / XDG resolution, so the lookups written against
+// Windows (USERPROFILE\Downloads, Documents-based config
+// finders) have real equivalents off-Windows.
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+/// An XDG base directory: the env var when it holds an
+/// absolute path (the spec says relative values are
+/// invalid), else the spec's default under the home dir.
+#[cfg(not(windows))]
+fn xdg_dir(var: &str, fallback: &[&str]) -> Option<PathBuf> {
+    if let Ok(x) = std::env::var(var) {
+        if x.starts_with('/') {
+            return Some(PathBuf::from(x));
+        }
+    }
+    let mut p = home_dir()?;
+    for seg in fallback {
+        p.push(seg);
+    }
+    Some(p)
+}
+
+/// The user's Downloads folder. Windows: USERPROFILE\
+/// Downloads (the original). Linux: XDG_DOWNLOAD_DIR from
+/// user-dirs.dirs when defined, else ~/Downloads.
+#[cfg(windows)]
+fn downloads_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .unwrap_or_else(|_| PathBuf::from("Downloads"))
+}
+
+#[cfg(target_os = "linux")]
+fn downloads_dir() -> PathBuf {
+    if let Some(d) = xdg_download_dir() {
+        return d;
+    }
+    home_dir()
+        .map(|h| h.join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn downloads_dir() -> PathBuf {
+    home_dir()
+        .map(|h| h.join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("Downloads"))
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_download_dir() -> Option<PathBuf> {
+    let cfg_home = xdg_dir("XDG_CONFIG_HOME", &[".config"])?;
+    let text = std::fs::read_to_string(cfg_home.join("user-dirs.dirs")).ok()?;
+    let home = home_dir()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("XDG_DOWNLOAD_DIR=") {
+            let v = v.trim().trim_matches('"');
+            if let Some(rel) = v.strip_prefix("$HOME/") {
+                return Some(home.join(rel));
+            }
+            if v.starts_with('/') {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    None
+}
+
 /// One emulator's update-check result (the user's ask, Oct 20): the
 /// version installed on this PC vs the latest official release.
 #[derive(Clone, Default)]
@@ -3683,8 +3763,9 @@ fn parse_probe_output(text: &str) -> (Option<f64>, DiskKind) {
 
 /// The one-time machine probe (study §3): total RAM and
 /// the boot drive's media type, asked once through the
-/// app's existing PowerShell pattern. Bounded — a hung
-/// or absent PowerShell costs a few seconds of the
+/// platform probe (PowerShell on Windows; /proc + /sys
+/// on Linux, sysctl on macOS — Stage 2 item 2). Bounded —
+/// a hung or absent probe costs a few seconds of the
 /// FIRST run ever and answers "unknown", which resolves
 /// to standard defaults. Every failure is silent by
 /// design: detection is a default-setter, not a feature.
@@ -3700,6 +3781,7 @@ fn probe_machine() -> Detection {
     }
 }
 
+#[cfg(windows)]
 fn ps_probe() -> Option<String> {
     let script = "$ram=''; $disk=''; \
         try { $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB,1) } catch {}; \
@@ -3733,6 +3815,112 @@ fn ps_probe() -> Option<String> {
             Err(_) => return None,
         }
     }
+}
+
+/// Linux probe (Stage 2 item 2): same output contract as
+/// the PowerShell original ("RAMGB=<n>" / "DISK=<kind>",
+/// parsed by parse_probe_output), sourced from /proc and
+/// /sys instead — total RAM from /proc/meminfo, and the
+/// media type from the rotational flag of the block device
+/// backing the root filesystem. Any gap reports Unknown,
+/// matching the Windows probe's failure semantics.
+#[cfg(target_os = "linux")]
+fn ps_probe() -> Option<String> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut ram_gb = None;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: f64 = rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .ok()?;
+            ram_gb = Some(kb / 1_048_576.0);
+            break;
+        }
+    }
+    let ram_gb = ram_gb?;
+    let disk = match linux_root_disk_kind() {
+        DiskKind::Ssd => "SSD",
+        DiskKind::Hdd => "HDD",
+        DiskKind::Unknown => "",
+    };
+    Some(format!("RAMGB={ram_gb:.1}\nDISK={disk}"))
+}
+
+/// The block device backing "/" (from /proc/mounts), with
+/// its partition suffix stripped: sda2 -> sda,
+/// nvme0n1p2 -> nvme0n1, mmcblk0p1 -> mmcblk0. Device-mapper
+/// and other virtual sources yield None.
+#[cfg(target_os = "linux")]
+fn linux_root_block_base() -> Option<String> {
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    let mut src = "";
+    for line in mounts.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 2 && f[1] == "/" {
+            src = f[0];
+            break;
+        }
+    }
+    let dev = src.strip_prefix("/dev/")?;
+    if dev.contains('/') || dev.is_empty() {
+        return None;
+    }
+    let mut b = dev.to_string();
+    if b.starts_with("nvme") || b.starts_with("mmcblk") {
+        if let Some(pos) = b.rfind('p') {
+            let tail = &b[pos + 1..];
+            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                b.truncate(pos);
+            }
+        }
+    } else {
+        while b.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+            b.pop();
+        }
+    }
+    if b.is_empty() {
+        None
+    } else {
+        Some(b)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_root_disk_kind() -> DiskKind {
+    let Some(base) = linux_root_block_base() else {
+        return DiskKind::Unknown;
+    };
+    let Ok(rot) =
+        std::fs::read_to_string(format!("/sys/block/{base}/queue/rotational"))
+    else {
+        return DiskKind::Unknown;
+    };
+    match rot.trim() {
+        "0" => DiskKind::Ssd,
+        "1" => DiskKind::Hdd,
+        _ => DiskKind::Unknown,
+    }
+}
+
+/// macOS probe (Stage 2 item 2): RAM from sysctl; disk kind
+/// is not probed (no cheap equivalent of the Windows media
+/// query), so it reports Unknown like a Windows probe miss.
+#[cfg(target_os = "macos")]
+fn ps_probe() -> Option<String> {
+    let out = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    let bytes: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(format!("RAMGB={:.1}\nDISK=", bytes / 1_073_741_824.0))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn ps_probe() -> Option<String> {
+    None
 }
 
 /// First-run setup, called from main() before the window
@@ -4038,13 +4226,46 @@ fn ra_stamp() -> (String, String) {
     (String::new(), String::new())
 }
 
+/// Is a process with one of these executable names running?
+/// (Stage 2 item 1.) Windows asks tasklist — the original
+/// behavior; Linux/macOS ask pgrep for an exact comm match.
+/// Names are the per-OS binary names (RA_PROC_NAMES /
+/// DOLPHIN_PROC_NAMES below). Fails soft (false) when the
+/// tool is missing, exactly like the Stage 1 degradation.
+#[cfg(windows)]
+fn proc_running(names: &[&str]) -> bool {
+    names.iter().any(|n| {
+        Command::new("tasklist")
+            .hide_window()
+            .args(["/FI", &format!("IMAGENAME eq {n}")])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .to_lowercase()
+                    .contains(&n.to_lowercase())
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(windows))]
+fn proc_running(names: &[&str]) -> bool {
+    names.iter().any(|n| {
+        Command::new("pgrep")
+            .args(["-x", n])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(windows)]
+const RA_PROC_NAMES: &[&str] = &["retroarch.exe"];
+#[cfg(not(windows))]
+const RA_PROC_NAMES: &[&str] = &["retroarch"];
+
 fn ra_running() -> bool {
-    Command::new("tasklist")
-        .hide_window()
-        .args(["/FI", "IMAGENAME eq retroarch.exe"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("retroarch.exe"))
-        .unwrap_or(false)
+    proc_running(RA_PROC_NAMES)
 }
 
 /// Why a buildbot lookup produced nothing: the server could not be
@@ -8457,9 +8678,7 @@ fn pick_patch_for_rom(patches: &[PathBuf], rom_len: usize) -> Option<PathBuf> {
 
 fn watch_downloads_for_patch() -> Option<PathBuf> {
     // The signed-in user's Downloads folder.
-    let dl_buf = std::env::var("USERPROFILE")
-        .map(|h| PathBuf::from(h).join("Downloads"))
-        .unwrap_or_else(|_| PathBuf::from("Downloads"));
+    let dl_buf = downloads_dir();
     let dl = dl_buf.as_path();
     let snapshot = |dir: &Path| -> std::collections::HashMap<String, std::time::SystemTime> {
         let mut m: std::collections::HashMap<String, std::time::SystemTime> = Default::default();
@@ -10351,6 +10570,35 @@ fn ps1_serial_for_game(game: &Game) -> Option<String> {
 /// PCs is redirected into OneDrive, so USERPROFILE\Documents
 /// does NOT resolve there; check the OneDrive location first. Older
 /// portable installs keep settings beside the exe instead.
+#[cfg(not(windows))]
+fn duckstation_user_dir(exe_dir: &Path) -> PathBuf {
+    // Portable installs keep settings beside the binary,
+    // same as on Windows.
+    if exe_dir.join("settings.ini").is_file() || exe_dir.join("database").is_dir()
+    {
+        return exe_dir.to_path_buf();
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(d) = xdg_dir("XDG_DATA_HOME", &[".local", "share"]) {
+        let c = d.join("duckstation");
+        if c.is_dir() {
+            return c;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(h) = home_dir() {
+        let c = h
+            .join("Library")
+            .join("Application Support")
+            .join("DuckStation");
+        if c.is_dir() {
+            return c;
+        }
+    }
+    exe_dir.to_path_buf()
+}
+
+#[cfg(windows)]
 fn duckstation_user_dir(exe_dir: &Path) -> PathBuf {
     if let Ok(home) = std::env::var("USERPROFILE") {
         let one = Path::new(&home)
@@ -10552,6 +10800,21 @@ fn dolphin_user_root(exe_dir: &Path) -> Option<PathBuf> {
             Path::new(&up)
                 .join("Documents")
                 .join("Dolphin Emulator"),
+        );
+    }
+    // Off-Windows user roots (Stage 2 item 4): Dolphin's
+    // Linux data dir holds Config/ directly, in the same
+    // layout the checks below expect.
+    #[cfg(target_os = "linux")]
+    if let Some(d) = xdg_dir("XDG_DATA_HOME", &[".local", "share"]) {
+        cands.push(d.join("dolphin-emu"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(h) = home_dir() {
+        cands.push(
+            h.join("Library")
+                .join("Application Support")
+                .join("Dolphin"),
         );
     }
     for c in &cands {
@@ -11026,13 +11289,17 @@ fn fix_gliden64_ini(gfx_dir: &Path, file_storage: bool) -> bool {
     changed
 }
 
+#[cfg(windows)]
+const DOLPHIN_PROC_NAMES: &[&str] = &["Dolphin.exe"];
+#[cfg(target_os = "linux")]
+const DOLPHIN_PROC_NAMES: &[&str] = &["dolphin-emu", "dolphin"];
+#[cfg(target_os = "macos")]
+const DOLPHIN_PROC_NAMES: &[&str] = &["Dolphin"];
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+const DOLPHIN_PROC_NAMES: &[&str] = &["dolphin-emu"];
+
 fn dolphin_running() -> bool {
-    Command::new("tasklist")
-        .hide_window()
-        .args(["/FI", "IMAGENAME eq Dolphin.exe"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("Dolphin.exe"))
-        .unwrap_or(false)
+    proc_running(DOLPHIN_PROC_NAMES)
 }
 
 /// Switch on Dolphin's "Load Custom Textures" — GFX.ini,
