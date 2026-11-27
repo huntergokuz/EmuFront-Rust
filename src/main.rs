@@ -11850,7 +11850,24 @@ fn install_texture_pack_inner(
     }
     Ok(msg)
 }
-// ---------------- file dialogs (via PowerShell) ---------------------
+// ---------------- file dialogs ---------------------
+// One contract on every platform: return the chosen path,
+// or None on cancel/failure. Windows keeps the original
+// PowerShell + WinForms scripts verbatim; Linux uses
+// zenity with a kdialog fallback, macOS osascript
+// (Stage 2 item 3 — the plan's zenity/kdialog fallback
+// route, so no new crate dependency).
+
+#[derive(Clone, Copy)]
+enum Dlg {
+    OpenJson,
+    OpenExe,
+    SaveJson,
+    Folder,
+    OpenMusic,
+}
+
+#[cfg(windows)]
 fn ps_dialog(script: &str) -> Option<String> {
     let out = Command::new("powershell")
         .hide_window()
@@ -11865,31 +11882,174 @@ fn ps_dialog(script: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
+fn native_dialog(kind: Dlg, def: &str) -> Option<String> {
+    match kind {
+        Dlg::OpenJson => ps_dialog(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Configuration (*.json)|*.json|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
+        ),
+        Dlg::OpenExe => ps_dialog(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Programs (*.exe)|*.exe|All files (*.*)|*.*'; $d.Title = 'Select the emulator executable'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
+        ),
+        Dlg::SaveJson => ps_dialog(&format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'Configuration (*.json)|*.json'; $d.FileName = '{def}'; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
+        )),
+        Dlg::Folder => ps_dialog(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }",
+        ),
+        Dlg::OpenMusic => ps_dialog(
+            "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Soundtracks & archives (*.rsn;*.zip;*.rar;*.7z;*.spc;*.nsf;*.nsfe;*.vgm;*.vgz;*.mid)|*.rsn;*.zip;*.rar;*.7z;*.spc;*.nsf;*.nsfe;*.vgm;*.vgz;*.mid|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
+        ),
+    }
+}
+
+/// The three outcomes of running a dialog helper: a pick,
+/// a cancel/failure, or the tool not being installed at
+/// all — the distinction the Linux fallback chain needs
+/// (a cancel in zenity must not pop a second dialog).
+#[cfg(not(windows))]
+enum DlgOut {
+    Picked(String),
+    Cancelled,
+    Missing,
+}
+
+#[cfg(not(windows))]
+fn dialog_run(cmd: &str, args: &[&str]) -> DlgOut {
+    match Command::new(cmd).args(args).output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DlgOut::Missing,
+        Err(_) => DlgOut::Cancelled,
+        Ok(out) => {
+            let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !t.is_empty() {
+                DlgOut::Picked(t)
+            } else {
+                DlgOut::Cancelled
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn native_dialog(kind: Dlg, def: &str) -> Option<String> {
+    let zen: Vec<String> = match kind {
+        Dlg::OpenJson => vec![
+            "--file-selection".into(),
+            "--title=Open configuration".into(),
+            "--file-filter=Configuration | *.json".into(),
+        ],
+        Dlg::OpenExe => vec![
+            "--file-selection".into(),
+            "--title=Select the emulator executable".into(),
+        ],
+        Dlg::SaveJson => vec![
+            "--file-selection".into(),
+            "--save".into(),
+            "--confirm-overwrite".into(),
+            format!("--filename={def}"),
+            "--file-filter=Configuration | *.json".into(),
+        ],
+        Dlg::Folder => vec![
+            "--file-selection".into(),
+            "--directory".into(),
+            "--title=Select folder".into(),
+        ],
+        Dlg::OpenMusic => vec![
+            "--file-selection".into(),
+            "--title=Import soundtrack".into(),
+            "--file-filter=Soundtracks & archives | *.rsn *.zip *.rar *.7z *.spc *.nsf *.nsfe *.vgm *.vgz *.mid".into(),
+        ],
+    };
+    let zen_refs: Vec<&str> = zen.iter().map(|s| s.as_str()).collect();
+    match dialog_run("zenity", &zen_refs) {
+        DlgOut::Picked(p) => return Some(p),
+        DlgOut::Cancelled => return None,
+        DlgOut::Missing => {}
+    }
+    let kde: Vec<String> = match kind {
+        Dlg::OpenJson => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.json".into(),
+        ],
+        Dlg::OpenExe => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "--title".into(),
+            "Select the emulator executable".into(),
+        ],
+        Dlg::SaveJson => vec![
+            "--getsavefilename".into(),
+            def.to_string(),
+            "*.json".into(),
+        ],
+        Dlg::Folder => vec!["--getexistingdirectory".into(), ".".into()],
+        Dlg::OpenMusic => vec![
+            "--getopenfilename".into(),
+            ".".into(),
+            "*.rsn *.zip *.rar *.7z *.spc *.nsf *.nsfe *.vgm *.vgz *.mid"
+                .into(),
+        ],
+    };
+    let kde_refs: Vec<&str> = kde.iter().map(|s| s.as_str()).collect();
+    match dialog_run("kdialog", &kde_refs) {
+        DlgOut::Picked(p) => Some(p),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_dialog(kind: Dlg, def: &str) -> Option<String> {
+    let def = def.replace('\\', "").replace('"', "");
+    let script = match kind {
+        Dlg::OpenJson => {
+            "POSIX path of (choose file with prompt \"Open configuration\")"
+                .to_string()
+        }
+        Dlg::OpenExe => {
+            "POSIX path of (choose file with prompt \"Select the emulator executable\")"
+                .to_string()
+        }
+        Dlg::SaveJson => format!(
+            "POSIX path of (choose file name with prompt \"Save configuration\" default name \"{def}\")"
+        ),
+        Dlg::Folder => {
+            "POSIX path of (choose folder with prompt \"Select folder\")"
+                .to_string()
+        }
+        Dlg::OpenMusic => {
+            "POSIX path of (choose file with prompt \"Import soundtrack\")"
+                .to_string()
+        }
+    };
+    match dialog_run("osascript", &["-e", &script]) {
+        DlgOut::Picked(p) => Some(p),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn native_dialog(_kind: Dlg, _def: &str) -> Option<String> {
+    None
+}
+
 fn pick_file_dialog() -> Option<String> {
-    ps_dialog(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Configuration (*.json)|*.json|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
-    )
+    native_dialog(Dlg::OpenJson, "")
 }
 
 /// The Emulators tab's picker (the user, Oct 24): point at
 /// the executable that corresponds to an emulator when
 /// the tab can't find it on its own.
 fn pick_exe_dialog() -> Option<String> {
-    ps_dialog(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Programs (*.exe)|*.exe|All files (*.*)|*.*'; $d.Title = 'Select the emulator executable'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
-    )
+    native_dialog(Dlg::OpenExe, "")
 }
 
 fn save_file_dialog(def: &str) -> Option<String> {
-    ps_dialog(&format!(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.SaveFileDialog; $d.Filter = 'Configuration (*.json)|*.json'; $d.FileName = '{def}'; if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
-    ))
+    native_dialog(Dlg::SaveJson, def)
 }
 
 fn pick_folder_dialog() -> Option<String> {
-    ps_dialog(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }",
-    )
+    native_dialog(Dlg::Folder, "")
 }
 
 
@@ -17978,9 +18138,7 @@ fn build_music_source(
 // ---------------- soundtrack import ----------------------------
 
 fn pick_music_file_dialog() -> Option<String> {
-    ps_dialog(
-        "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Soundtracks & archives (*.rsn;*.zip;*.rar;*.7z;*.spc;*.nsf;*.nsfe;*.vgm;*.vgz;*.mid)|*.rsn;*.zip;*.rar;*.7z;*.spc;*.nsf;*.nsfe;*.vgm;*.vgz;*.mid|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { $d.FileName }",
-    )
+    native_dialog(Dlg::OpenMusic, "")
 }
 
 /// "Find this soundtrack" targets (design sec. 4.5): only the
