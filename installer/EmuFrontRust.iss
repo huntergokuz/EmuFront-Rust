@@ -22,7 +22,7 @@
 ; ============================================================
 
 #define MyAppName "EmuFront Rust"
-#define MyAppVersion "1.01"
+#define MyAppVersion "0.08 Alpha"
 #define MyAppPublisher "Huntergokuz"
 #define MyAppExeName "EmuFrontRust.exe"
 
@@ -48,7 +48,7 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 VersionInfoProductName={#MyAppName}
-VersionInfoVersion=1.1.0.0
+VersionInfoVersion=0.8.0.0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -60,6 +60,11 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; \
 [Files]
 ; The app itself (single native exe, no runtime dependencies).
 Source: "pkg\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; MinGW runtime DLLs the soundtrack player needs at runtime;
+; the Oct 23 ship carried them and the player fails without them.
+Source: "pkg\libgcc_s_seh-1.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "pkg\libstdc++-6.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "pkg\libwinpthread-1.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; The icon, installed beside the exe so shortcuts and the
 ; uninstall entry keep using it.
 Source: "emufront-rust.ico"; DestDir: "{app}"; Flags: ignoreversion
