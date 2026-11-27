@@ -2628,11 +2628,60 @@ fn resolve_emu_tab_row(
 }
 
 /// Is this a file the user may pick as an emulator
-/// executable? It must exist and be an .exe — the file
-/// picker's own filter, re-checked here so a typed path
-/// or a same-named text file can't sneak in as a program.
+/// executable? The picker's own filter, re-checked here so
+/// a typed path or a same-named text file can't sneak in
+/// as a program. `exists` is the caller's runnable-file
+/// predicate (emu_path_runnable in production). On Windows
+/// the name must end in .exe; off-Windows there is no such
+/// convention (Stage 2 item 5) — the predicate's executable
+/// bit is the real gate, and only obvious documents are
+/// refused by name.
 fn emu_pick_ok(path: &str, exists: &dyn Fn(&str) -> bool) -> bool {
-    !path.trim().is_empty() && path.to_lowercase().ends_with(".exe") && exists(path)
+    if path.trim().is_empty() || !exists(path) {
+        return false;
+    }
+    emu_pick_name_ok(path)
+}
+
+#[cfg(windows)]
+fn emu_pick_name_ok(path: &str) -> bool {
+    path.to_lowercase().ends_with(".exe")
+}
+
+#[cfg(not(windows))]
+fn emu_pick_name_ok(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    ![
+        ".txt", ".md", ".json", ".ini", ".cfg", ".toml", ".log", ".png",
+        ".jpg", ".jpeg", ".gif", ".zip", ".7z",
+    ]
+    .iter()
+    .any(|e| lower.ends_with(e))
+}
+
+/// The production pick predicate: the file exists, and off
+/// Windows it carries an executable bit — a Linux emulator
+/// binary without one cannot be spawned at all, so it is
+/// not a runnable pick.
+fn emu_path_runnable(p: &str) -> bool {
+    let path = Path::new(p);
+    if !path.is_file() {
+        return false;
+    }
+    emu_path_executable(path)
+}
+
+#[cfg(unix)]
+fn emu_path_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn emu_path_executable(_path: &Path) -> bool {
+    true
 }
 
 /// Start the emulator program itself: the launch path's
@@ -3985,10 +4034,102 @@ const EMU_SOURCES: &[EmuSource] = &[
     EmuSource { name: "Mednafen", exe: "mednafen.exe", repo: None, page: "https://mednafen.github.io/" },
 ];
 
+/// The profile lookup for one catalog entry. On Windows a
+/// profile matches the entry's `.exe` name; off-Windows it
+/// matches any of the project's Linux binary names (Stage 2
+/// item 5) — the same emulator ships as dolphin-emu /
+/// pcsx2-qt / duckstation there, not as a .exe.
+#[cfg(windows)]
+fn emu_source_match<'m>(
+    src: &EmuSource,
+    by_exe: &'m HashMap<String, PathBuf>,
+) -> Option<&'m PathBuf> {
+    by_exe.get(src.exe)
+}
+
+#[cfg(not(windows))]
+fn emu_source_match<'m>(
+    src: &EmuSource,
+    by_exe: &'m HashMap<String, PathBuf>,
+) -> Option<&'m PathBuf> {
+    emu_source_exe_names(src)
+        .iter()
+        .find_map(|n| by_exe.get(*n))
+}
+
+/// Linux binary names per catalog entry (lowercase, as the
+/// by_exe map keys are). Projects with no Linux build
+/// (Project64, BizHawk) fall back to their Windows name,
+/// which simply never matches a Linux profile.
+#[cfg(not(windows))]
+fn emu_source_exe_names(src: &EmuSource) -> Vec<&'static str> {
+    match src.name {
+        "Dolphin" => vec!["dolphin-emu", "dolphin"],
+        "PCSX2" => vec!["pcsx2-qt", "pcsx2"],
+        "DuckStation" => vec!["duckstation", "duckstation-qt"],
+        "Mesen" => vec!["mesen"],
+        "SNES9x" => vec!["snes9x-gtk", "snes9x"],
+        "mGBA" => vec!["mgba-qt", "mgba"],
+        "PPSSPP" => vec!["ppsspp", "ppsspp-qt"],
+        "melonDS" => vec!["melonds"],
+        "Azahar" => vec!["azahar"],
+        "RPCS3" => vec!["rpcs3"],
+        "Cemu" => vec!["cemu"],
+        "MAME" => vec!["mame"],
+        "FBNeo" => vec!["fbneo"],
+        "Flycast" => vec!["flycast"],
+        "xemu" => vec!["xemu"],
+        "Stella" => vec!["stella"],
+        "VBA-M" => vec!["visualboyadvance-m", "vbam"],
+        "Mednafen" => vec!["mednafen"],
+        _ => vec![src.exe],
+    }
+}
+
+/// Installed-version probe for a catalog entry: the PE
+/// version resource on Windows; off-Windows, the binary's
+/// `--version` answer (Stage 2 item 5) — the first
+/// version-looking token wins, the same scan
+/// retroarch_version uses. Best-effort: no answer reads as
+/// "unknown", never as a crash.
+#[cfg(windows)]
+fn emu_installed_version(exe: &Path) -> Option<String> {
+    pe_version_string(exe)
+}
+
+#[cfg(not(windows))]
+fn emu_installed_version(exe: &Path) -> Option<String> {
+    cli_version_string(exe)
+}
+
+#[cfg(not(windows))]
+fn cli_version_string(exe: &Path) -> Option<String> {
+    let out = Command::new(exe)
+        .arg("--version")
+        .hide_window()
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    for tok in text.split_whitespace() {
+        let cand = tok.trim_matches(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '.'
+        });
+        let cand = cand.strip_prefix('v').unwrap_or(cand);
+        if cand.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && cand.contains('.')
+            && cand.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
 /// Read a PE exe's version-resource string ("FileVersion", falling
 /// back to "ProductVersion"). The version resource stores each entry
 /// as: WORD length, WORD value-length, WORD type(=1), UTF-16 key,
 /// DWORD-aligned UTF-16 value.
+#[cfg(windows)]
 fn pe_version_string(path: &Path) -> Option<String> {
     let data = std::fs::read(path).ok()?;
     fn read_entry(data: &[u8], key: &str) -> Option<String> {
@@ -4139,24 +4280,34 @@ fn check_emu_updates(profiles: &[Profile]) -> BTreeMap<String, EmuUpdateInfo> {
     let mut out: BTreeMap<String, EmuUpdateInfo> = BTreeMap::new();
     // RetroArch: version is real, but updates flow through the app's
     // channel machinery at startup (buildbot) — informational row.
-    if let Some(exe) = by_exe.get("retroarch.exe") {
+    // Off-Windows the profile name is the bare binary, and updates
+    // belong to the OS package manager (Stage 2 item 6).
+    #[cfg(windows)]
+    let ra_profile = by_exe.get("retroarch.exe");
+    #[cfg(not(windows))]
+    let ra_profile = by_exe.get("retroarch");
+    if let Some(exe) = ra_profile {
         let installed = retroarch_version(exe)
             .unwrap_or_else(|| "unknown".into());
         out.insert(
             "RetroArch".into(),
             EmuUpdateInfo {
                 installed,
-                latest: "via buildbot channel".into(),
+                latest: if cfg!(windows) {
+                    "via buildbot channel".into()
+                } else {
+                    "via your package manager".into()
+                },
                 status: "info".into(),
                 url: "https://buildbot.libretro.com/stable/".into(),
             },
         );
     }
     for src in EMU_SOURCES {
-        let Some(exe) = by_exe.get(src.exe) else {
+        let Some(exe) = emu_source_match(src, &by_exe) else {
             continue;
         };
-        let installed = pe_version_string(exe);
+        let installed = emu_installed_version(exe);
         let Some(repo) = src.repo else {
             out.insert(
                 src.name.into(),
@@ -4365,8 +4516,19 @@ fn ra_remote_detailed(
     }
 }
 
+/// Off-Windows, RetroArch updates belong to the OS (Stage 2
+/// item 6): the buildbot channel only ships Windows builds,
+/// and downloading one over a distro/Flatpak install would
+/// corrupt it. The startup check therefore reports the
+/// clean notice and touches nothing.
+#[cfg(not(windows))]
+fn ra_ensure(_channel: &str) -> String {
+    "RetroArch: on this platform it is updated by your package manager — EmuFront leaves the install untouched".to_string()
+}
+
 /// Check the channel and update RetroArch in place if newer.
 /// Blocking — call from a worker thread.
+#[cfg(windows)]
 fn ra_ensure(channel: &str) -> String {
     let (have_ch, have_label) = ra_stamp();
     let (url, label) = match ra_remote_detailed(channel) {
@@ -12114,7 +12276,16 @@ impl Proto {
             games: Vec::new(),
             profiles: Vec::new(),
             systems: Vec::new(),
-            view: if ask { View::Picker } else { View::Home },
+            // The startup picker chooses a RetroArch buildbot
+            // channel — Windows-only machinery (Stage 2 item
+            // 6); off-Windows the app opens on Home and the
+            // one startup check reports the package-manager
+            // notice instead.
+            view: if ask && cfg!(windows) {
+                View::Picker
+            } else {
+                View::Home
+            },
             wall: Vec::new(),
             bucket: None,
             search: String::new(),
@@ -13353,7 +13524,7 @@ impl Proto {
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
-                    if ui.button("RetroArch build…").clicked() {
+                    if cfg!(windows) && ui.button("RetroArch build…").clicked() {
                         self.view = View::Picker;
                     }
                     ui.label(
@@ -15998,7 +16169,11 @@ impl Proto {
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "Start an emulator on its own — no game loaded. Paths come from your emulator profiles; if one can't be found, pick its .exe yourself and EmuFront will remember it.",
+                            if cfg!(windows) {
+                                "Start an emulator on its own — no game loaded. Paths come from your emulator profiles; if one can't be found, pick its .exe yourself and EmuFront will remember it."
+                            } else {
+                                "Start an emulator on its own — no game loaded. Paths come from your emulator profiles; if one can't be found, pick its program yourself and EmuFront will remember it."
+                            },
                         )
                         .size(11.5)
                         .color(TEXT_DIM),
@@ -16118,7 +16293,7 @@ impl Proto {
             }
             if let Some(spec) = select_for {
                 if let Some(picked) = pick_exe_dialog() {
-                    if emu_pick_ok(&picked, &exists) {
+                    if emu_pick_ok(&picked, &emu_path_runnable) {
                         self.settings
                             .emu_overrides
                             .insert(spec.key.to_string(), picked.clone());
@@ -16147,7 +16322,8 @@ impl Proto {
                         self.status = msg;
                     } else {
                         self.emu_tab_status = format!(
-                            "⚠ That file isn't a runnable .exe — {} still has no executable.",
+                            "⚠ That file isn't a runnable {} — {} still has no executable.",
+                            if cfg!(windows) { ".exe" } else { "program" },
                             spec.label
                         );
                     }
@@ -19487,11 +19663,21 @@ fn main() {
             resolve_emu_tab(&EMU_TAB_SPECS[0], &[], None, &all_exist),
             EmuTabState::Missing { stale: None }
         );
-        // pick validation: existing .exe only (any case)
-        assert!(emu_pick_ok("C:\\emu\\Dolphin.EXE", &all_exist));
-        assert!(!emu_pick_ok("C:\\emu\\dolphin.txt", &all_exist));
-        assert!(!emu_pick_ok("C:\\emu\\Dolphin.exe", &none_exist));
-        assert!(!emu_pick_ok("  ", &all_exist));
+        // pick validation: on Windows an existing .exe only
+        // (any case); off-Windows an existing runnable name
+        // that isn't an obvious document (Stage 2 item 5)
+        if cfg!(windows) {
+            assert!(emu_pick_ok("C:\\emu\\Dolphin.EXE", &all_exist));
+            assert!(!emu_pick_ok("C:\\emu\\dolphin.txt", &all_exist));
+            assert!(!emu_pick_ok("C:\\emu\\Dolphin.exe", &none_exist));
+            assert!(!emu_pick_ok("  ", &all_exist));
+        } else {
+            assert!(emu_pick_ok("/emu/dolphin-emu", &all_exist));
+            assert!(emu_pick_ok("/emu/pcsx2-qt", &all_exist));
+            assert!(!emu_pick_ok("/emu/dolphin.txt", &all_exist));
+            assert!(!emu_pick_ok("/emu/dolphin-emu", &none_exist));
+            assert!(!emu_pick_ok("  ", &all_exist));
+        }
         // persistence shape: the overrides serialize as a
         // plain {key: path} object and parse back; blanks
         // are dropped on both sides of the round-trip
@@ -21162,10 +21348,14 @@ fn main() {
         let (ch, label) = ra_stamp();
         println!("settings channel={} ask={}", st.ra_channel, st.ra_ask);
         println!("stamp channel={} label={}", ch, label);
-        match ra_remote_detailed(&st.ra_channel) {
-            Ok((url, l)) => println!("remote label={} url={}", l, url),
-            Err(RaRemoteErr::Unparseable) => println!("remote unparseable"),
-            Err(RaRemoteErr::Unreachable) => println!("remote unreachable"),
+        if cfg!(windows) {
+            match ra_remote_detailed(&st.ra_channel) {
+                Ok((url, l)) => println!("remote label={} url={}", l, url),
+                Err(RaRemoteErr::Unparseable) => println!("remote unparseable"),
+                Err(RaRemoteErr::Unreachable) => println!("remote unreachable"),
+            }
+        } else {
+            println!("remote skipped: off-Windows builds are package-managed");
         }
         println!("ra_running={}", ra_running());
         return;
