@@ -192,7 +192,7 @@ use eframe::egui;
 use eframe::egui::{Color32, Pos2, Rect, Sense, Vec2};
 use sha1::{Digest, Sha1};
 
-const APP_VERSION: &str = "0.07 Alpha";
+const APP_VERSION: &str = "0.08 Alpha";
 const BG: Color32 = Color32::from_rgb(27, 27, 38);
 const PANEL: Color32 = Color32::from_rgb(35, 35, 51);
 const ACCENT: Color32 = Color32::from_rgb(124, 92, 255);

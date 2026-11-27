@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-0.07%20Alpha-blueviolet" alt="Release 0.07 Alpha">
+  <img src="https://img.shields.io/badge/release-0.08%20Alpha-blueviolet" alt="Release 0.08 Alpha">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2B%20%2B%20Linux-blue" alt="Windows 10+ 64-bit and Linux">
   <img src="https://img.shields.io/badge/built%20with-Rust-orange" alt="Built with Rust">
@@ -26,7 +26,7 @@ executable (no runtime to install) built for very large libraries — it is
 developed and tested against a real library of over **200,000 games**, and
 designed to stay responsive on modest hardware, not just gaming PCs.
 
-**Current public release: 0.07 Alpha.** The public version line starts at
+**Current release: 0.08 Alpha.** The public version line started at
 0.07 Alpha and climbs (0.08, 0.09, …) toward a full 1.0 release.
 
 > **EmuFront includes no ROMs and no BIOS files.** The application ships
@@ -143,12 +143,15 @@ The complete, detailed feature list lives in
 ## Download
 
 Prebuilt builds are published on this repository's
-**[Releases](../../releases)** page, starting with **0.07 Alpha**.
+**[Releases](../../releases)** page, starting with **0.07 Alpha**;
+the current release is **0.08 Alpha**.
 
-**Linux:** the source tree now builds and runs on Linux (Stage 1 —
-see *Building from source* below); a packaged Linux download is
-planned. On Linux you will need `libxkbcommon-x11` and a `7z` binary
-on your PATH.
+**Linux:** EmuFront builds and runs on Linux, and a packaged tarball
+is built from this tree (`packaging/linux/make-tarball.sh`). You will
+need `libxkbcommon-x11` (the one hard requirement) plus `7z` and
+`zenity` for the unpacking and file-picker features — see
+`packaging/linux/DEPENDENCIES.txt`. RetroArch on Linux is updated by
+your package manager; EmuFront leaves that install untouched.
 
 EmuFront only *points at* your emulators — it never bundles, embeds, or
 modifies them. Each emulator stays its own standalone install.
@@ -172,12 +175,13 @@ they remain your own.
 
 ## Roadmap
 
-- **Windows** — the current release platform (0.07 Alpha, above).
+- **Windows** — the current release platform (0.08 Alpha, above).
 - **In development** — favorites and personal star ratings, custom
   shelves, a "Surprise me" random picker, a backlog roulette, and smart
   shelves (never played / not played in a year / no box art yet).
-- **Linux** — in the tree now: the Stage 1 port is folded into this
-  source (builds and runs; packaging and polish in progress).
+- **Linux** — in the tree now: the port is folded into this source,
+  with native file dialogs, hardware and process probes, per-OS
+  emulator catalogs, a Linux tarball package, and a Linux CI job.
 - **macOS** — next. EmuFront is built on a cross-platform Rust
   UI foundation; the remaining work is file paths, emulator launching,
   and packaging.
