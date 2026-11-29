@@ -46,7 +46,7 @@ jobs:
         # zenity backs the native file dialogs.
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-0 libxkbcommon-dev p7zip-full zenity
+          sudo apt-get install -y libxkbcommon-x11-0 libxkbcommon-dev libasound2-dev p7zip-full zenity
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
